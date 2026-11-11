@@ -1,84 +1,71 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import { api } from '../api';
+import {
+  ClockIcon,
+  StethoscopeIcon,
+  UserIcon,
+  ShieldIcon,
+  AlertTriangleIcon,
+  CheckCircleIcon,
+  PlusIcon,
+  ActivityIcon,
+} from './Icons';
 
 export default function Waitlist({ user, setMessage }) {
-  const [bedsFree, setBedsFree] = useState(0);
-  const [bedsTotal, setBedsTotal] = useState(0);
-  const [stays, setStays] = useState([]);
+  const [doctors, setDoctors] = useState([]);
   const [patients, setPatients] = useState([]);
   const [patientId, setPatientId] = useState('');
+  const [doctorId, setDoctorId] = useState('');
+  const [startTime, setStartTime] = useState('');
   const [priority, setPriority] = useState('normal');
   const [submitting, setSubmitting] = useState(false);
-  const [dischargingId, setDischargingId] = useState(null);
+  const [loading, setLoading] = useState(true);
 
-  const isFetchingRef = useRef(false);
-  const isMountedRef = useRef(true);
-
-  const loadIcu = async () => {
-    if (isFetchingRef.current) return;
-    if (document.visibilityState === 'hidden') return;
-
-    isFetchingRef.current = true;
-    try {
-      const data = await api('/icu');
-      if (!isMountedRef.current) return;
-      setBedsFree(data.beds_free ?? 0);
-      setBedsTotal(data.beds_total ?? 0);
-      setStays(data.stays || []);
-    } catch (err) {
-      if (isMountedRef.current) setMessage({ text: err.message, isError: true });
-    } finally {
-      isFetchingRef.current = false;
-    }
-  };
+  const isStaff = ['admin', 'reception'].includes(user.role);
 
   useEffect(() => {
-    isMountedRef.current = true;
-    loadIcu();
-
-    const interval = setInterval(loadIcu, 4000);
-
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') loadIcu();
-    };
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-
-    const loadPatients = async () => {
+    const load = async () => {
       try {
-        const pList = await api('/patients');
-        if (!isMountedRef.current) return;
-        setPatients(pList);
-        if (pList.length > 0) setPatientId(pList[0].id);
-      } catch {
-        // Patients endpoint may not be accessible to all roles
+        const [docs] = await Promise.all([api('/doctors')]);
+        setDoctors(docs || []);
+        if (docs && docs.length > 0) setDoctorId(docs[0].id);
+
+        if (isStaff) {
+          const patList = await api('/patients');
+          setPatients(patList || []);
+          if (patList && patList.length > 0) setPatientId(patList[0].id);
+        }
+      } catch (err) {
+        setMessage({ text: err.message, isError: true });
+      } finally {
+        setLoading(false);
       }
     };
-    loadPatients();
+    load();
+  }, [isStaff]);
 
-    return () => {
-      isMountedRef.current = false;
-      clearInterval(interval);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-    };
-  }, []);
-
-  const handleRequestBed = async (e) => {
+  const handleJoinWaitlist = async (e) => {
     e.preventDefault();
-    if (!patientId) {
-      setMessage({ text: 'Please select a patient.', isError: true });
+    if (!doctorId || !startTime) {
+      setMessage({ text: 'Please specify the doctor and requested slot date/time.', isError: true });
       return;
     }
+
     setSubmitting(true);
+    const payload = {
+      doctor_id: Number(doctorId),
+      start: startTime.replace('T', ' '),
+      priority,
+    };
+    if (isStaff && patientId) payload.patient_id = Number(patientId);
+
     try {
-      await api('/icu/request', 'POST', {
-        patient_id: Number(patientId),
-        priority,
-      });
+      await api('/waitlist', 'POST', payload);
       setMessage({
-        text: 'Request sent. The scheduler admits patients by priority when a bed is free.',
+        text: 'Patient successfully placed on priority waitlist. Scheduler automatically promotes to booked upon cancellation.',
         isError: false,
       });
-      setTimeout(loadIcu, 400);
+      setStartTime('');
     } catch (err) {
       setMessage({ text: err.message, isError: true });
     } finally {
@@ -86,172 +73,165 @@ export default function Waitlist({ user, setMessage }) {
     }
   };
 
-  const handleDischarge = async (pId) => {
-    setDischargingId(pId);
-    try {
-      await api('/icu/discharge', 'POST', { patient_id: Number(pId) });
-      if (isMountedRef.current)
-        setMessage({ text: 'Patient discharged successfully.', isError: false });
-      loadIcu();
-    } catch (err) {
-      if (isMountedRef.current) setMessage({ text: err.message, isError: true });
-    } finally {
-      if (isMountedRef.current) setDischargingId(null);
-    }
+  const setPresetTime = (offsetHours) => {
+    const target = new Date(Date.now() + offsetHours * 3600 * 1000);
+    target.setMinutes(target.getMinutes() >= 30 ? 30 : 0);
+    target.setSeconds(0);
+    const iso = new Date(target.getTime() - target.getTimezoneOffset() * 60000)
+      .toISOString()
+      .slice(0, 16);
+    setStartTime(iso);
   };
 
-  // Guard against bedsTotal=0 before data loads
-  const occupiedBeds = bedsTotal > 0 ? Math.max(0, bedsTotal - bedsFree) : 0;
-  const occupancyPct = bedsTotal > 0
-    ? Math.min(100, Math.round((occupiedBeds / bedsTotal) * 100))
-    : 0;
-
-  const fillColor =
-    occupancyPct > 85 ? 'var(--danger)' :
-    occupancyPct > 60 ? 'var(--warning)' :
-    'var(--success)';
-
   return (
-    <section className="tab" id="tab-icu">
-      <h2>ICU Bed Allocation &amp; Emergency Triage</h2>
-
-      {/* ── Capacity monitor ── */}
-      <div className="icu-capacity-card" role="region" aria-label="ICU bed capacity">
-        <div className="icu-capacity-label">
-          <div className="icu-capacity-title">Bed Availability</div>
-          <div className="icu-beds-count">
-            <span
-              id="beds"
-              style={{ color: bedsFree > 0 ? 'var(--success-text)' : 'var(--danger-text)' }}
-            >
-              {bedsFree} free
-            </span>
-            <span style={{ color: 'var(--text-muted)', fontWeight: 500, fontSize: '1rem' }}>
-              {' '}/ {bedsTotal} total
-            </span>
-          </div>
-          {bedsTotal > 0 && (
-            <div className="icu-capacity-util">
-              {occupancyPct}% occupied
-            </div>
-          )}
+    <div className="module-container">
+      <div className="module-header">
+        <div>
+          <h2 className="module-title">Patient Waitlist &amp; Priority Triage</h2>
+          <p className="module-subtitle">
+            Automated priority queuing engine for fully booked doctor consultation slots.
+          </p>
         </div>
-
-        {bedsTotal > 0 && (
-          <div
-            className="capacity-track"
-            role="progressbar"
-            aria-valuenow={occupancyPct}
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-label={`${occupancyPct}% beds occupied`}
-          >
-            <div
-              className="capacity-fill"
-              style={{ width: `${occupancyPct}%`, backgroundColor: fillColor }}
-            />
-          </div>
-        )}
       </div>
 
-      {/* ── Bed request form ── */}
-      <form id="icu-form" onSubmit={handleRequestBed}>
-        <h3>Request an ICU Bed</h3>
-        <div className="booking-form-grid">
-          <label htmlFor="icu-patient">
-            <span className="label-text">Patient</span>
-            <select
-              id="icu-patient"
-              value={patientId}
-              onChange={(e) => setPatientId(e.target.value)}
-            >
-              {patients.length === 0 && (
-                <option value="">Loading patients…</option>
-              )}
-              {patients.map((p) => (
-                <option key={p.id} value={p.id}>{p.name}</option>
-              ))}
-            </select>
-          </label>
+      {/* ── Explanation Banner ── */}
+      <div className="info-banner-card">
+        <div className="banner-icon">
+          <ActivityIcon size={24} />
+        </div>
+        <div className="banner-content">
+          <h4>How the Medislot Concurrency Scheduler Works</h4>
+          <p>
+            When a patient cancels an existing consultation, the background C++ scheduler thread detects the freed slot and immediately assigns it to the highest-priority patient waiting in the queue. Emergency triage requests are prioritized ahead of standard appointments.
+          </p>
+        </div>
+      </div>
 
-          <label htmlFor="icu-priority">
-            <span className="label-text">Priority Level</span>
-            <select
-              id="icu-priority"
-              value={priority}
-              onChange={(e) => setPriority(e.target.value)}
-            >
-              <option value="normal">Normal</option>
-              <option value="emergency">Emergency — High Priority</option>
-            </select>
-          </label>
+      {/* ── Request Form ── */}
+      <div className="table-card p-6 mt-6">
+        <div className="form-card-title-row">
+          <div className="modal-icon-badge primary">
+            <PlusIcon size={18} />
+          </div>
+          <div>
+            <h3 className="section-title">Queue a Patient on Waitlist</h3>
+            <p className="text-sm text-muted">
+              Select the targeted doctor and slot. If the slot is currently taken, the patient joins the waitlist.
+            </p>
+          </div>
         </div>
 
-        <div className="form-actions">
-          <button type="submit" disabled={submitting || patients.length === 0}>
-            {submitting ? 'Requesting…' : 'Request Bed'}
-          </button>
-        </div>
-      </form>
-
-      {/* ── Allocation table ── */}
-      <h2 style={{ marginTop: 'var(--space-6)' }}>Active Allocations &amp; Priority Queue</h2>
-      <div className="table-wrapper">
-        <table id="icu-table" aria-label="ICU Bed Allocations and Queue">
-          <thead>
-            <tr>
-              <th scope="col">Patient</th>
-              <th scope="col">Priority</th>
-              <th scope="col">Status</th>
-              <th scope="col">Action</th>
-            </tr>
-          </thead>
-          <tbody>
-            {stays.length === 0 ? (
-              <tr>
-                <td colSpan="4" className="td-empty">
-                  No active ICU stays or waitlist requests.
-                </td>
-              </tr>
-            ) : (
-              stays.map((row, idx) => {
-                const isEmergency = row.priority === 'emergency';
-                const isAdmitted  = row.status === 'admitted';
-                return (
-                  <tr
-                    key={row.patient_id || idx}
-                    className={isEmergency ? 'row-emergency' : ''}
+        <form onSubmit={handleJoinWaitlist} className="mt-4">
+          <div className="modal-form-grid">
+            {isStaff && (
+              <div className="form-group span-full">
+                <label htmlFor="wl-patient" className="field-label">
+                  Patient
+                </label>
+                <div className="select-with-icon">
+                  <UserIcon size={18} className="field-icon" />
+                  <select
+                    id="wl-patient"
+                    className="modern-input with-prefix"
+                    value={patientId}
+                    onChange={(e) => setPatientId(e.target.value)}
+                    required
                   >
-                    <td style={{ fontWeight: 600 }}>{row.patient}</td>
-                    <td>
-                      <span className={`badge ${isEmergency ? 'badge-emergency' : 'badge-info'}`}>
-                        {isEmergency ? 'Emergency' : 'Normal'}
-                      </span>
-                    </td>
-                    <td>
-                      <span className={`badge ${isAdmitted ? 'badge-success' : 'badge-warning'}`}>
-                        {isAdmitted ? 'Admitted' : 'Waiting'}
-                      </span>
-                    </td>
-                    <td>
-                      {isAdmitted && (
-                        <button
-                          type="button"
-                          className="danger btn-sm"
-                          disabled={dischargingId === row.patient_id}
-                          onClick={() => handleDischarge(row.patient_id)}
-                        >
-                          {dischargingId === row.patient_id ? 'Discharging…' : 'Discharge'}
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })
+                    {patients.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} {p.phone ? `(${p.phone})` : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
             )}
-          </tbody>
-        </table>
+
+            <div className="form-group">
+              <label htmlFor="wl-doctor" className="field-label">
+                Attending Physician
+              </label>
+              <div className="select-with-icon">
+                <StethoscopeIcon size={18} className="field-icon" />
+                <select
+                  id="wl-doctor"
+                  className="modern-input with-prefix"
+                  value={doctorId}
+                  onChange={(e) => setDoctorId(e.target.value)}
+                  required
+                >
+                  {doctors.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.name} — {d.specialty}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="form-group">
+              <label htmlFor="wl-priority" className="field-label">
+                Priority Tier
+              </label>
+              <div className="select-with-icon">
+                <ShieldIcon size={18} className="field-icon" />
+                <select
+                  id="wl-priority"
+                  className="modern-input with-prefix"
+                  value={priority}
+                  onChange={(e) => setPriority(e.target.value)}
+                >
+                  <option value="normal">Normal Priority</option>
+                  {isStaff && <option value="emergency">Emergency (High Triage)</option>}
+                </select>
+              </div>
+            </div>
+
+            <div className="form-group span-full">
+              <div className="label-row-with-action">
+                <label htmlFor="wl-start" className="field-label">
+                  Desired Consultation Slot
+                </label>
+                <span className="text-xs text-muted">Exact 30-min window</span>
+              </div>
+              <div className="input-with-icon">
+                <ClockIcon size={18} className="input-prefix-icon" />
+                <input
+                  id="wl-start"
+                  type="datetime-local"
+                  step="1800"
+                  className="modern-input with-prefix"
+                  value={startTime}
+                  onChange={(e) => setStartTime(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="preset-times-row">
+                <span className="preset-label">Quick select:</span>
+                <button type="button" className="btn-preset" onClick={() => setPresetTime(2)}>
+                  +2 hrs
+                </button>
+                <button type="button" className="btn-preset" onClick={() => setPresetTime(4)}>
+                  +4 hrs
+                </button>
+                <button type="button" className="btn-preset" onClick={() => setPresetTime(24)}>
+                  Tomorrow
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="mt-4 flex-end">
+            <button
+              type="submit"
+              className="btn-primary"
+              disabled={submitting}
+            >
+              {submitting ? 'Registering on Waitlist…' : 'Join Priority Waitlist'}
+            </button>
+          </div>
+        </form>
       </div>
-    </section>
+    </div>
   );
 }
